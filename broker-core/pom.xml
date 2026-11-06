@@ -342,7 +342,6 @@
                 <broker.clean.between.tests>true</broker.clean.between.tests>
                 <qpid.test_receive_timeout>${profile.test_receive_timeout}</qpid.test_receive_timeout>
                 <qpid.tests.mms.messagestore.persistence>${profile.qpid.tests.mms.messagestore.persistence}</qpid.tests.mms.messagestore.persistence>
-                <java.io.tmpdir>${java.io.tmpdir}</java.io.tmpdir>
               </systemPropertyVariables>
             </configuration>
             <executions>
