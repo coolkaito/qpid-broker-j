@@ -259,17 +259,42 @@ public class AmqpManagementFacade
             throws JMSException
     {
         final MessageProducer producer = session.createProducer(session.createQueue(_managementAddress));
-
-        final MapMessage createMessage = session.createMapMessage();
-        createMessage.setStringProperty("type", type);
-        createMessage.setStringProperty("operation", "DELETE");
-        createMessage.setStringProperty("index", "object-path");
-
-        createMessage.setStringProperty("key", name);
-        producer.send(createMessage);
-        if (session.getTransacted())
+        Throwable failure = null;
+        try
         {
-            session.commit();
+            final MapMessage createMessage = session.createMapMessage();
+            createMessage.setStringProperty("type", type);
+            createMessage.setStringProperty("operation", "DELETE");
+            createMessage.setStringProperty("index", "object-path");
+            createMessage.setStringProperty("key", name);
+            producer.send(createMessage);
+            if (session.getTransacted())
+            {
+                session.commit();
+            }
+        }
+        catch (JMSException | RuntimeException | Error e)
+        {
+            failure = e;
+            throw e;
+        }
+        finally
+        {
+            try
+            {
+                producer.close();
+            }
+            catch (JMSException | RuntimeException | Error e)
+            {
+                if (failure == null)
+                {
+                    throw e;
+                }
+                if (failure != e)
+                {
+                    failure.addSuppressed(e);
+                }
+            }
         }
     }
 
