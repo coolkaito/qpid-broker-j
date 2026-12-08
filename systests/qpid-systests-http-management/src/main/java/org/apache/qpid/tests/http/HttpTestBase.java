@@ -67,12 +67,12 @@ public abstract class HttpTestBase extends BrokerAdminUsingTestBase
 
     protected String getVirtualHost()
     {
-        return getClass().getSimpleName() + "_" + getTestName();
+        return getFullTestName();
     }
 
     protected String getVirtualHostNode()
     {
-        return getClass().getSimpleName() + "_" + getTestName();
+        return getFullTestName();
     }
 
     public HttpTestHelper getHelper()

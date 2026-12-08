@@ -122,7 +122,7 @@ public abstract class JmsTestBase extends BrokerAdminUsingTestBase
 
     protected String getVirtualHostName()
     {
-        return getClass().getSimpleName() + "_" + getTestName();
+        return getFullTestName();
     }
 
     protected Queue getQueue(String queueName) throws Exception

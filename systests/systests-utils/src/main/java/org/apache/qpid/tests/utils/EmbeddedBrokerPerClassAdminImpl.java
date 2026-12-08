@@ -23,17 +23,14 @@ package org.apache.qpid.tests.utils;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Principal;
 import java.security.cert.X509Certificate;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -46,6 +43,7 @@ import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import javax.security.auth.Subject;
@@ -78,7 +76,6 @@ import org.apache.qpid.server.security.SubjectExecutionContext;
 import org.apache.qpid.server.security.auth.TaskPrincipal;
 import org.apache.qpid.server.security.auth.manager.oauth2.cloudfoundry.CloudFoundryOAuth2IdentityResolverService;
 import org.apache.qpid.server.store.MemoryConfigurationStore;
-import org.apache.qpid.server.util.FileUtils;
 import org.apache.qpid.server.virtualhost.QueueManagingVirtualHost;
 import org.apache.qpid.server.virtualhostnode.JsonVirtualHostNode;
 import org.apache.qpid.test.utils.tls.TlsResource;
@@ -91,29 +88,32 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
     private static final Logger LOGGER = LoggerFactory.getLogger(EmbeddedBrokerPerClassAdminImpl.class);
     public static final String TYPE = "EMBEDDED_BROKER_PER_CLASS";
     private final Map<String, Integer> _ports = new HashMap<>();
+    private BrokerClassResources _classResources;
+    private BrokerInvocationResources _invocationResources;
     private String _tempAuthProvider;
     private SystemLauncher _systemLauncher;
     private Broker<?> _broker;
     private VirtualHostNode<?> _currentVirtualHostNode;
     private String _currentWorkDirectory;
     private boolean _isPersistentStore;
-    private Map<String, String> _preservedProperties;
+    private Exception _shutdownFailure;
 
     @Override
     public void beforeTestClass(final Class testClass)
     {
-        _preservedProperties = new HashMap<>();
+        if (_classResources == null)
+        {
+            final BrokerClassResources resources = new BrokerClassResources(testClass, null);
+            resources.attach(this);
+        }
+        _shutdownFailure = null;
         try
         {
-            String timestamp = new SimpleDateFormat("yyyyMMddHHmmss").format(new Date(System.currentTimeMillis()));
-            _currentWorkDirectory = Files.createTempDirectory(String.format("qpid-work-%s-%s-", timestamp, testClass.getSimpleName())).toString();
-
-            ConfigItem[] configItems = (ConfigItem[]) testClass.getAnnotationsByType(ConfigItem.class);
-            Arrays.stream(configItems).filter(ConfigItem::jvm).forEach(i ->
-            {
-                _preservedProperties.put(i.name(), System.getProperty(i.name()));
-                System.setProperty(i.name(), i.value());
-            });
+            _currentWorkDirectory = _classResources.createDirectory(
+                    "qpid-work-" + testClass.getSimpleName()).toString();
+            final ConfigItem[] configItems = (ConfigItem[]) testClass.getAnnotationsByType(ConfigItem.class);
+            Arrays.stream(configItems).filter(ConfigItem::jvm)
+                    .forEach(item -> _classResources.overrideProperty(item.name(), item.value()));
             Map<String, String> context = new HashMap<>();
             SystemTestBrokerContext.applyResourceDefaults(context);
             SystemTestBrokerContext.copyBrokerSystemProperties(context);
@@ -130,6 +130,7 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
 
             if (Thread.getDefaultUncaughtExceptionHandler() == null)
             {
+                _classResources.restoreAfterShutdown(() -> Thread.setDefaultUncaughtExceptionHandler(null));
                 Thread.setDefaultUncaughtExceptionHandler(new UncaughtExceptionHandler());
             }
 
@@ -145,6 +146,15 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
         }
         catch (Exception e)
         {
+            _classResources.recordFailure(e);
+            try
+            {
+                afterTestClass(testClass);
+            }
+            catch (RuntimeException cleanupException)
+            {
+                e.addSuppressed(cleanupException);
+            }
             throw new BrokerAdminException("Failed to start broker for test class", e);
         }
     }
@@ -152,7 +162,14 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
     @Override
     public void beforeTestMethod(final Class testClass, final Method method)
     {
-        final String virtualHostNodeName = testClass.getSimpleName() + "_" + method.getName();
+        _invocationResources = _classResources.invocation(method, null);
+        _invocationResources.start();
+    }
+
+    @Override
+    public void beforeTestMethod(final Class testClass, final Method method, final String virtualHostNodeName)
+    {
+        _currentVirtualHostNode = null;
         final String storeType = System.getProperty("virtualhostnode.type");
         _isPersistentStore = !"Memory".equals(storeType);
 
@@ -190,28 +207,102 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
         final Subject createSubject = new Subject(true, principals, Set.of(), Set.of());
 
         SubjectExecutionContext.withSubjectUnchecked(createSubject, () ->
-                _currentVirtualHostNode = _broker.createChild(VirtualHostNode.class, attributes));
+        {
+            _currentVirtualHostNode = _broker.createChild(VirtualHostNode.class, attributes);
+            return null;
+        });
     }
 
     @Override
     public void afterTestMethod(final Class testClass, final Method method)
     {
+        if (_invocationResources != null)
+        {
+            _invocationResources.close();
+        }
+    }
+
+    @Override
+    public void finishInvocationRuntime(final Class testClass, final Method method)
+    {
+        Throwable failure = null;
+        try
+        {
+            cleanVirtualHostNode();
+        }
+        catch (RuntimeException | Error e)
+        {
+            failure = e;
+            throw e;
+        }
+        finally
+        {
+            try
+            {
+                restoreAuthenticationProvider(method);
+            }
+            catch (RuntimeException | Error e)
+            {
+                if (failure == null)
+                {
+                    failure = e;
+                    throw e;
+                }
+                if (failure != e)
+                {
+                    failure.addSuppressed(e);
+                }
+            }
+            finally
+            {
+                _currentVirtualHostNode = null;
+                _tempAuthProvider = null;
+            }
+        }
+    }
+
+    private void cleanVirtualHostNode()
+    {
+        if (_currentVirtualHostNode == null)
+        {
+            return;
+        }
         final Principal systemPrincipal = _systemLauncher.getSystemPrincipal();
         final Principal taskPrincipal = new TaskPrincipal("afterTestMethod");
-        Set<Principal> principals = Set.of(systemPrincipal, taskPrincipal);
-        Subject deleteSubject = new Subject(true, principals, Set.of(), Set.of());
-        SubjectExecutionContext.withSubject(deleteSubject, () -> {
-            if (Boolean.getBoolean("broker.clean.between.tests"))
+        final Set<Principal> principals = Set.of(systemPrincipal, taskPrincipal);
+        final Subject deleteSubject = new Subject(true, principals, Set.of(), Set.of());
+        SubjectExecutionContext.withSubject(deleteSubject, () ->
+        {
+            if (_currentVirtualHostNode == null)
             {
-                _currentVirtualHostNode.delete();
+                return;
             }
-            else
+            Throwable failure = null;
+            try
             {
                 _currentVirtualHostNode.setAttributes(Map.of(VirtualHostNode.DEFAULT_VIRTUAL_HOST_NODE, false));
+                _currentVirtualHostNode.stop();
             }
+            catch (RuntimeException | Error e)
+            {
+                failure = e;
+            }
+            try
+            {
+                // close releases the configuration executor without deleting the original stores.
+                _currentVirtualHostNode.close();
+            }
+            catch (RuntimeException | Error e)
+            {
+                failure = BrokerClassResources.combine(failure, e);
+            }
+            BrokerClassResources.rethrow(failure);
         });
+    }
 
-        if (method.getAnnotation(AddOAuth2MockProvider.class) != null)
+    private void restoreAuthenticationProvider(final Method method)
+    {
+        if (method.getAnnotation(AddOAuth2MockProvider.class) != null && _tempAuthProvider != null)
         {
             final AmqpPort<?> port = (AmqpPort<?>) _broker.getPorts().stream().filter(p -> "AMQP".equals(p.getName()))
                     .findFirst().orElse(null);
@@ -225,23 +316,60 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
     @Override
     public void afterTestClass(final Class testClass)
     {
-        _systemLauncher.shutdown();
-        _ports.clear();
-        if (Boolean.getBoolean("broker.clean.between.tests"))
+        if (_classResources != null)
         {
-            FileUtils.delete(new File(_currentWorkDirectory), true);
+            _classResources.close();
         }
+    }
 
-        _preservedProperties.forEach((k,v)-> {
-            if (v == null)
+    @Override
+    public void finishClassRuntime(final Class testClass)
+    {
+        try
+        {
+            if (_systemLauncher != null)
             {
-                System.clearProperty(k);
+                _systemLauncher.shutdown();
             }
-            else
+            if (_shutdownFailure != null)
             {
-                System.setProperty(k, v);
+                throw new BrokerAdminException("Failed to shut down broker", _shutdownFailure);
             }
-        });
+        }
+        finally
+        {
+            _ports.clear();
+        }
+    }
+
+    @Override
+    public void setClassResources(final BrokerClassResources resources)
+    {
+        _classResources = resources;
+    }
+
+    @Override
+    public void setInvocationResources(final BrokerInvocationResources resources)
+    {
+        _invocationResources = resources;
+    }
+
+    @Override
+    public void registerArtifactDirectory(final Path directory)
+    {
+        _classResources.registerDirectory(directory);
+    }
+
+    @Override
+    public void preserveTestArtifacts()
+    {
+        _classResources.retain();
+    }
+
+    @Override
+    public String getVirtualHostName()
+    {
+        return _currentVirtualHostNode == null ? null : _currentVirtualHostNode.getName();
     }
 
     @Override
@@ -590,6 +718,7 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
             identityResolverEndpoint.setNeedsAuth(true);
             identityResolverEndpoint.setResponse(200, String.format("{\"user_name\":\"%s\"}", "xxx"));
 
+            _invocationResources.restoreAfterInvocation(server::stop);
             server.start();
             server.setEndpoints(Map.of(TEST_IDENTITY_RESOLVER_ENDPOINT_PATH, identityResolverEndpoint));
 
@@ -597,6 +726,13 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
 
             final SSLContext sc = SSLContext.getInstance("TLSv1.3");
             sc.init(null, trustingTrustManager, new java.security.SecureRandom());
+            final SSLSocketFactory originalFactory = HttpsURLConnection.getDefaultSSLSocketFactory();
+            final HostnameVerifier originalVerifier = HttpsURLConnection.getDefaultHostnameVerifier();
+            _invocationResources.restoreAfterInvocation(() ->
+            {
+                HttpsURLConnection.setDefaultSSLSocketFactory(originalFactory);
+                HttpsURLConnection.setDefaultHostnameVerifier(originalVerifier);
+            });
             HttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory());
             HttpsURLConnection.setDefaultHostnameVerifier(new BlindHostnameVerifier());
         }
@@ -606,7 +742,8 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
         }
 
         final Map<String, Object> authProviderAttributes = new HashMap<>();
-        String testOAuthProvider = "testOAuthProvider";
+        final String testOAuthProvider = "testOAuthProvider-" + _classResources.hashCode() + "-" +
+                System.nanoTime();
         authProviderAttributes.put(ConfiguredObject.NAME, testOAuthProvider);
         authProviderAttributes.put(ConfiguredObject.TYPE, "OAuth2");
         authProviderAttributes.put("clientId", TEST_CLIENT_ID);
@@ -625,6 +762,13 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
         authProviderAttributes.put("trustStore", TEST_TRUST_STORE_NAME);
         authProviderAttributes.put("secureOnlyMechanisms", List.of());
         final AuthenticationProvider<?> auth = _broker.createChild(AuthenticationProvider.class, authProviderAttributes);
+        final Principal principal = _systemLauncher.getSystemPrincipal();
+        _invocationResources.restoreAfterInvocation(() -> SubjectExecutionContext.withSubjectUnchecked(
+                new Subject(true, Set.of(principal), Set.of(), Set.of()), () ->
+                {
+                    auth.delete();
+                    return null;
+                }));
         final AmqpPort<?> port = (AmqpPort<?>) _broker.getPorts().stream().filter(p -> "AMQP".equals(p.getName()))
                 .findFirst().orElse(null);
         if (port != null)
@@ -729,6 +873,7 @@ public class EmbeddedBrokerPerClassAdminImpl implements BrokerAdmin
         @Override
         public void exceptionOnShutdown(final Exception e)
         {
+            _shutdownFailure = e;
             if (e instanceof IllegalStateException || e instanceof IllegalStateTransitionException)
             {
                 LOGGER.error("IllegalStateException occurred on broker shutdown in test");

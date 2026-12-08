@@ -430,10 +430,19 @@ public class HttpTestHelper
      */
     public void removeKeyStoreFromPort(final String cn) throws Exception
     {
-        submitRequest("port/HTTP", "POST", Map.of(Port.KEY_STORE, "systestsKeyStore"), SC_OK);
-        submitRequest("keystore/" + cn, "DELETE", Map.of(), SC_OK);
-        postJson("port/HTTP/updateTLS", Map.of(), TYPE_BOOLEAN, SC_OK);
+        final String requestHostName = _requestHostName;
+        _requestHostName = "localhost";
         setTls(false);
+        try
+        {
+            submitRequest("port/HTTP", "POST", Map.of(Port.KEY_STORE, "systestsKeyStore"), SC_OK);
+            submitRequest("keystore/" + cn, "DELETE", Map.of(), SC_OK);
+            postJson("port/HTTP/updateTLS", Map.of(), TYPE_BOOLEAN, SC_OK);
+        }
+        finally
+        {
+            _requestHostName = requestHostName;
+        }
     }
 
     private static class TrustAllTrustManager implements X509TrustManager

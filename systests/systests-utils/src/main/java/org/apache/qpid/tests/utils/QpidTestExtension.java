@@ -20,95 +20,107 @@
 
 package org.apache.qpid.tests.utils;
 
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 
-import org.junit.jupiter.api.extension.Extension;
+import org.junit.jupiter.api.extension.AfterEachCallback;
+import org.junit.jupiter.api.extension.BeforeAllCallback;
+import org.junit.jupiter.api.extension.BeforeEachCallback;
+import org.junit.jupiter.api.extension.ConditionEvaluationResult;
+import org.junit.jupiter.api.extension.ExecutionCondition;
 import org.junit.jupiter.api.extension.ExtensionContext;
-import org.junit.jupiter.api.extension.InvocationInterceptor;
-import org.junit.jupiter.api.extension.ReflectiveInvocationContext;
-import org.junit.jupiter.api.extension.TestInstanceFactory;
-import org.junit.jupiter.api.extension.TestInstanceFactoryContext;
-import org.junit.jupiter.api.extension.TestInstancePreDestroyCallback;
-import org.junit.jupiter.api.extension.TestInstantiationException;
+import org.junit.jupiter.api.extension.TestInstancePostProcessor;
 
-import org.apache.qpid.test.utils.TestUtils;
+import org.apache.qpid.test.utils.TestFailureHandler;
 
-public class QpidTestExtension implements Extension, InvocationInterceptor, TestInstanceFactory,
-        TestInstancePreDestroyCallback
+public class QpidTestExtension implements BeforeAllCallback, BeforeEachCallback, AfterEachCallback,
+        ExecutionCondition, TestInstancePostProcessor, TestFailureHandler
 {
-    private BrokerAdmin _brokerAdmin;
-    private Class<?> _testClass;
-    private boolean beforeMethod;
+    private static final ExtensionContext.Namespace NAMESPACE =
+            ExtensionContext.Namespace.create(QpidTestExtension.class);
 
-    public Object createTestInstance(final TestInstanceFactoryContext factoryCtx, final ExtensionContext ctx)
-            throws TestInstantiationException
+    @Override
+    public void beforeAll(final ExtensionContext context)
     {
-        _testClass = TestUtils.getTestClass(ctx);
-        final RunBrokerAdmin runBrokerAdmin = _testClass.getAnnotation(RunBrokerAdmin.class);
-        final String type = runBrokerAdmin == null ?
+        final Class<?> testClass = context.getRequiredTestClass();
+        final BrokerClassResources resources = new BrokerClassResources(testClass, context);
+        context.getStore(NAMESPACE).put(BrokerClassResources.class, resources);
+        final RunBrokerAdmin annotation = testClass.getAnnotation(RunBrokerAdmin.class);
+        final String type = annotation == null ?
                 System.getProperty("qpid.tests.brokerAdminType", EmbeddedBrokerPerClassAdminImpl.TYPE) :
-                runBrokerAdmin.type();
+                annotation.type();
         final BrokerAdmin original = new BrokerAdminFactory().createInstance(type);
-        _brokerAdmin = new LoggingBrokerAdminDecorator(original);
-        _brokerAdmin.beforeTestClass(_testClass);
-        BrokerAdminUsingTestBase test;
-        try
-        {
-            test = (BrokerAdminUsingTestBase) factoryCtx.getTestClass().getConstructor().newInstance();
-        }
-        catch (InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException e)
-        {
-            throw new RuntimeException("Failed to instantiate test class " + factoryCtx.getTestClass().getSimpleName(), e);
-        }
-        return test.setBrokerAdmin(original);
+        // Only the class resource owns shutdown, even when the selected admin is itself AutoCloseable.
+        context.getStore(NAMESPACE).put(BrokerAdminHolder.class, new BrokerAdminHolder(original));
+        resources.attach(new LoggingBrokerAdminDecorator(original));
+        resources.start();
+        context.getTestInstance().ifPresent(instance -> ((BrokerAdminUsingTestBase) instance).setBrokerAdmin(original));
     }
 
-    public void interceptBeforeEachMethod(final InvocationInterceptor.Invocation<Void> invocation,
-                                          final ReflectiveInvocationContext<Method> invocationContext,
-                                          final ExtensionContext extensionContext) throws Throwable
+    @Override
+    public void postProcessTestInstance(final Object instance, final ExtensionContext context)
     {
-        if (!beforeMethod)
+        final BrokerAdminHolder holder = context.getStore(NAMESPACE)
+                .get(BrokerAdminHolder.class, BrokerAdminHolder.class);
+        if (holder != null)
         {
-            final Method method = TestUtils.getTestMethod(extensionContext);
-            _brokerAdmin.beforeTestMethod(_testClass, method);
-            beforeMethod = true;
+            ((BrokerAdminUsingTestBase) instance).setBrokerAdmin(holder.admin());
         }
-        invocation.proceed();
     }
 
-    public void preDestroyTestInstance(ExtensionContext ctx)
+    @Override
+    public void beforeEach(final ExtensionContext context)
     {
-        _brokerAdmin.afterTestClass(_testClass);
+        final BrokerInvocationResources invocation = resources(context).invocation(
+                context.getRequiredTestMethod(), context.getUniqueId());
+        context.getStore(NAMESPACE).put(BrokerInvocationResources.class, invocation);
+        invocation.start();
     }
 
-    public void interceptTestMethod(final InvocationInterceptor.Invocation<Void> invocation,
-                                    final ReflectiveInvocationContext<Method> invocationContext,
-                                    final ExtensionContext extensionContext) throws Throwable
+    @Override
+    public void afterEach(final ExtensionContext context)
     {
-        final Method method = TestUtils.getTestMethod(extensionContext);
-        BrokerSpecific brokerSpecific = method.getAnnotation(BrokerSpecific.class);
-        if (brokerSpecific == null)
+        context.getExecutionException().ifPresent(resources(context)::recordFailure);
+        final BrokerInvocationResources invocation = context.getStore(NAMESPACE)
+                .get(BrokerInvocationResources.class, BrokerInvocationResources.class);
+        if (invocation != null)
         {
-            brokerSpecific = method.getDeclaringClass().getAnnotation(BrokerSpecific.class);
+            invocation.close();
         }
-        if (brokerSpecific != null && !brokerSpecific.kind().equalsIgnoreCase(_brokerAdmin.getKind()))
+    }
+
+    @Override
+    public void recordFailure(final ExtensionContext context, final Throwable failure)
+    {
+        resources(context).recordFailure(failure);
+    }
+
+    private static BrokerClassResources resources(final ExtensionContext context)
+    {
+        return context.getStore(NAMESPACE).get(BrokerClassResources.class, BrokerClassResources.class);
+    }
+
+    @Override
+    public ConditionEvaluationResult evaluateExecutionCondition(final ExtensionContext context)
+    {
+        // Class startup remains available to user @BeforeAll methods. Method conditions run before fixture setup.
+        if (context.getTestMethod().isEmpty())
         {
-            // log skipping
-            invocation.skip();
+            return ConditionEvaluationResult.enabled("No test method");
         }
-        if (!beforeMethod)
+        final Method method = context.getRequiredTestMethod();
+        BrokerSpecific specific = method.getAnnotation(BrokerSpecific.class);
+        if (specific == null)
         {
-            _brokerAdmin.beforeTestMethod(_testClass, method);
+            specific = method.getDeclaringClass().getAnnotation(BrokerSpecific.class);
         }
-        try
+        if (specific != null && !specific.kind().equalsIgnoreCase(resources(context).getAdmin().getKind()))
         {
-            invocation.proceed();
+            return ConditionEvaluationResult.disabled("Requires broker kind " + specific.kind());
         }
-        finally
-        {
-            _brokerAdmin.afterTestMethod(_testClass, method);
-            beforeMethod = false;
-        }
+        return ConditionEvaluationResult.enabled("Broker kind is supported");
+    }
+
+    private record BrokerAdminHolder(BrokerAdmin admin)
+    {
     }
 }

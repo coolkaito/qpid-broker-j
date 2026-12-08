@@ -22,6 +22,7 @@ package org.apache.qpid.tests.utils;
 
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
+import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
 import ch.qos.logback.classic.LoggerContext;
@@ -34,6 +35,7 @@ public class LoggingBrokerAdminDecorator implements BrokerAdmin
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(LoggingBrokerAdminDecorator.class);
     private final BrokerAdmin _delegate;
+    private BrokerClassResources _resources;
 
     public LoggingBrokerAdminDecorator(final BrokerAdmin delegate)
     {
@@ -43,6 +45,9 @@ public class LoggingBrokerAdminDecorator implements BrokerAdmin
     @Override
     public void beforeTestClass(final Class testClass)
     {
+        final LoggerContext context = ((ch.qos.logback.classic.Logger) LOGGER).getLoggerContext();
+        final String original = context.getProperty(LogbackPropertyValueDiscriminator.CLASS_QUALIFIED_TEST_NAME);
+        _resources.restoreAfterShutdown(() -> setClassQualifiedTestName(original));
         setClassQualifiedTestName(testClass.getName());
         LOGGER.info("========================= starting broker for test class : " + testClass.getSimpleName());
         _delegate.beforeTestClass(testClass);
@@ -51,9 +56,15 @@ public class LoggingBrokerAdminDecorator implements BrokerAdmin
     @Override
     public void beforeTestMethod(final Class testClass, final Method method)
     {
+        _delegate.beforeTestMethod(testClass, method);
+    }
+
+    @Override
+    public void beforeTestMethod(final Class testClass, final Method method, final String invocationName)
+    {
         LOGGER.info("========================= prepare test environment for test : " + testClass.getSimpleName() + "#" + method.getName());
 
-        _delegate.beforeTestMethod(testClass, method);
+        _delegate.beforeTestMethod(testClass, method, invocationName);
 
         LOGGER.info("========================= executing test : " + testClass.getSimpleName() + "#" + method.getName());
         setClassQualifiedTestName(testClass.getName() + "." + method.getName());
@@ -63,11 +74,17 @@ public class LoggingBrokerAdminDecorator implements BrokerAdmin
     @Override
     public void afterTestMethod(final Class testClass, final Method method)
     {
+        _delegate.afterTestMethod(testClass, method);
+    }
+
+    @Override
+    public void finishInvocationRuntime(final Class testClass, final Method method)
+    {
         LOGGER.info("========================= stop executing test : " + testClass.getSimpleName() + "#" + method.getName());
         setClassQualifiedTestName(testClass.getName());
         LOGGER.info("========================= cleaning up test environment for test : " + testClass.getSimpleName() + "#" + method.getName());
 
-        _delegate.afterTestMethod(testClass, method);
+        _delegate.finishInvocationRuntime(testClass, method);
 
         setClassQualifiedTestName(testClass.getName());
         LOGGER.info("========================= cleaning done for test : " + testClass.getSimpleName() + "#" + method.getName());
@@ -76,12 +93,49 @@ public class LoggingBrokerAdminDecorator implements BrokerAdmin
     @Override
     public void afterTestClass(final Class testClass)
     {
+        _delegate.afterTestClass(testClass);
+    }
+
+    @Override
+    public void finishClassRuntime(final Class testClass)
+    {
         LOGGER.info("========================= stopping broker for test class: " + testClass.getSimpleName());
 
-        _delegate.afterTestClass(testClass);
+        _delegate.finishClassRuntime(testClass);
 
         LOGGER.info("========================= stopping broker done for test class : " + testClass.getSimpleName());
         setClassQualifiedTestName(null);
+    }
+
+    @Override
+    public void setClassResources(final BrokerClassResources resources)
+    {
+        _resources = resources;
+        _delegate.setClassResources(resources);
+    }
+
+    @Override
+    public void setInvocationResources(final BrokerInvocationResources resources)
+    {
+        _delegate.setInvocationResources(resources);
+    }
+
+    @Override
+    public void registerArtifactDirectory(final Path directory)
+    {
+        _delegate.registerArtifactDirectory(directory);
+    }
+
+    @Override
+    public void preserveTestArtifacts()
+    {
+        _delegate.preserveTestArtifacts();
+    }
+
+    @Override
+    public String getVirtualHostName()
+    {
+        return _delegate.getVirtualHostName();
     }
 
     @Override
