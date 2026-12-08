@@ -23,77 +23,37 @@ package org.apache.qpid.server.store.berkeleydb.replication;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
-
-import java.util.concurrent.atomic.AtomicReference;
 
 import javax.jms.Connection;
 import javax.jms.JMSException;
 import javax.jms.Queue;
 import javax.jms.Session;
 
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 import org.apache.qpid.systests.ConnectionBuilder;
 import org.apache.qpid.systests.JmsProvider;
 import org.apache.qpid.systests.Utils;
 
 @TestInstance(TestInstance.Lifecycle.PER_METHOD)
+@ExtendWith(GroupBrokerAdminExtension.class)
 public class GroupJmsTestBase
 {
     private static final int FAILOVER_CYCLECOUNT = 40;
     private static final int FAILOVER_CONNECTDELAY = 1000;
     static final int SHORT_FAILOVER_CYCLECOUNT = 2;
     static final int SHORT_FAILOVER_CONNECTDELAY = 200;
-    private static final AtomicReference<Class<?>> _testClass = new AtomicReference<>();
-
-    private static JmsProvider _jmsProvider;
-    private static GroupBrokerAdmin _groupBrokerAdmin;
+    private JmsProvider _jmsProvider;
+    private GroupBrokerAdmin _groupBrokerAdmin;
 
     private String _testName;
 
-    @BeforeAll
-    public static void setUpTestBase()
+    void setTestResources(final GroupBrokerAdmin groupBrokerAdmin, final String testName)
     {
-        assumeTrue("BDB".equals(System.getProperty("virtualhostnode.type", "BDB")),
-                "VirtualHostNodeStoreType should be BDB");
-
+        _groupBrokerAdmin = groupBrokerAdmin;
+        _testName = testName;
         _jmsProvider = Utils.getJmsProvider();
-    }
-
-    @AfterAll
-    public static void tearDownTestBase()
-    {
-        Class<?> testClass = _testClass.get();
-        if (testClass != null && _testClass.compareAndSet(testClass, null))
-        {
-            _groupBrokerAdmin.afterTestClass(testClass);
-        }
-    }
-
-    @BeforeEach
-    public void beforeTestMethod(final TestInfo testInfo) throws Exception
-    {
-        if (_testClass.compareAndSet(null, GroupJmsTestBase.this.getClass() ))
-        {
-            _groupBrokerAdmin = new GroupBrokerAdmin();
-            _groupBrokerAdmin.beforeTestClass(GroupJmsTestBase.this.getClass());
-        }
-        _testName = testInfo.getTestMethod()
-                .orElseThrow(() -> new RuntimeException("Failed to resolve test method"))
-                .getName();
-        _groupBrokerAdmin.beforeTestMethod(getClass(), getClass().getMethod(_testName));
-    }
-
-    @AfterEach
-    public void afterTestMethod() throws Exception
-    {
-        _groupBrokerAdmin.afterTestMethod(getClass(), getClass().getMethod(_testName));
     }
 
     GroupBrokerAdmin getBrokerAdmin()
