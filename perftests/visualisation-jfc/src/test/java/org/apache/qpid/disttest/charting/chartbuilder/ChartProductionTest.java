@@ -32,6 +32,9 @@ import org.jfree.chart.JFreeChart;
 import org.jfree.chart.plot.XYPlot;
 import org.jfree.chart.title.ShortTextTitle;
 import org.jfree.data.general.Dataset;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,18 +45,14 @@ import org.apache.qpid.disttest.charting.seriesbuilder.DatasetHolder;
 import org.apache.qpid.disttest.charting.seriesbuilder.SeriesBuilder;
 import org.apache.qpid.disttest.charting.seriesbuilder.SeriesRow;
 import org.apache.qpid.disttest.charting.writer.ChartWriter;
-import org.apache.qpid.test.utils.TestFileUtils;
+import org.apache.qpid.test.utils.ClassScopedTestDirectory;
+import org.apache.qpid.test.utils.UnitTestBase;
 
 /**
  * Tests the production of the different chart types.  To manually
  * verify the generated output, set the system property {@link #RETAIN_TEST_CHARTS}
  * to prevent the automatic deletion of the test chart directory.
  */
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-
-import org.apache.qpid.test.utils.UnitTestBase;
-
 public class ChartProductionTest extends UnitTestBase
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(ChartProductionTest.class);
@@ -76,12 +75,18 @@ public class ChartProductionTest extends UnitTestBase
 
     private static final String RETAIN_TEST_CHARTS = "retainTestCharts";
 
+    @RegisterExtension
+    private static final ClassScopedTestDirectory DIRECTORIES =
+            new ClassScopedTestDirectory(() -> System.getProperties().containsKey(RETAIN_TEST_CHARTS));
+
     private final SeriesDefinition _seriesDefinition = mock(SeriesDefinition.class);
     private final ChartingDefinition _chartingDefinition = mock(ChartingDefinition.class);
     private final ChartWriter _writer = new ChartWriter();
 
+    private File _chartDirectory;
+
     @BeforeEach
-    public void setUp()
+    public void setUp() throws Exception
     {
 
         when(_seriesDefinition.getSeriesLegend()).thenReturn(TEST_SERIESLEGEND);
@@ -95,17 +100,13 @@ public class ChartProductionTest extends UnitTestBase
         when(_chartingDefinition.getYAxisTitle()).thenReturn(TEST_YAXIS);
         when(_chartingDefinition.getSeriesDefinitions()).thenReturn(Collections.singletonList(_seriesDefinition));
 
-        File chartDir = TestFileUtils.createTestDirectory("charts", false);
-        if (!System.getProperties().containsKey(RETAIN_TEST_CHARTS))
+        _chartDirectory = DIRECTORIES.createDirectory(getTestName()).toFile();
+        if (System.getProperties().containsKey(RETAIN_TEST_CHARTS))
         {
-            chartDir.deleteOnExit();
-        }
-        else
-        {
-            LOGGER.info("Charting directory for manual observation " + chartDir);
+            LOGGER.info("Charting directory for manual observation {}", _chartDirectory);
         }
 
-        _writer.setOutputDirectory(chartDir);
+        _writer.setOutputDirectory(_chartDirectory);
     }
 
     @Test

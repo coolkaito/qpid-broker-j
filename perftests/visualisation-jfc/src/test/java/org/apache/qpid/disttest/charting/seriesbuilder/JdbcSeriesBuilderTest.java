@@ -29,11 +29,12 @@ import java.io.FileWriter;
 import java.io.PrintWriter;
 import java.util.Collections;
 
-import org.apache.qpid.disttest.charting.definition.SeriesDefinition;
-
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
+import org.apache.qpid.disttest.charting.definition.SeriesDefinition;
+import org.apache.qpid.test.utils.ClassScopedTestDirectory;
 import org.apache.qpid.test.utils.UnitTestBase;
 
 public class JdbcSeriesBuilderTest extends UnitTestBase
@@ -44,6 +45,9 @@ public class JdbcSeriesBuilderTest extends UnitTestBase
     private static final Integer TEST_SERIES1_STROKE_WIDTH = 3;
     private static final String TEST_SERIES1_SHAPE_NAME = "cross";
 
+    @RegisterExtension
+    private static final ClassScopedTestDirectory DIRECTORIES = new ClassScopedTestDirectory();
+
     private final DatasetHolder _seriesWalkerCallback = mock(DatasetHolder.class);
 
     private File _testTempDir;
@@ -51,8 +55,8 @@ public class JdbcSeriesBuilderTest extends UnitTestBase
     @BeforeEach
     public void setUp() throws Exception
     {
+        _testTempDir = DIRECTORIES.createDirectory(getTestName()).toFile();
         when(_seriesWalkerCallback.getNumberOfDimensions()).thenReturn(2);
-        _testTempDir = createTestTemporaryDirectory();
         createTestCsvIn(_testTempDir);
     }
 
@@ -96,13 +100,5 @@ public class JdbcSeriesBuilderTest extends UnitTestBase
                 TEST_SERIES1_STROKE_WIDTH,
                 TEST_SERIES1_SHAPE_NAME);
         return definition;
-    }
-
-    private File createTestTemporaryDirectory()
-    {
-        File tmpDir = new File(System.getProperty("java.io.tmpdir"), "testdef" + System.nanoTime());
-        tmpDir.mkdirs();
-        tmpDir.deleteOnExit();
-        return tmpDir;
     }
 }

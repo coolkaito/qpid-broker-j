@@ -28,20 +28,24 @@ import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
-import org.apache.qpid.test.utils.TestFileUtils;
-
+import org.apache.qpid.test.utils.ClassScopedTestDirectory;
 import org.apache.qpid.test.utils.UnitTestBase;
 
 public class ConfigFileHelperTest extends UnitTestBase
 {
-    private File _testDir;
+    @RegisterExtension
+    private static final ClassScopedTestDirectory DIRECTORIES = new ClassScopedTestDirectory();
+
     private final ConfigFileHelper _configFileHelper = new ConfigFileHelper();
 
+    private File _testDir;
+
     @BeforeEach
-    public void setUp() throws Exception
+    public void setUp() throws IOException
     {
-        _testDir = TestFileUtils.createTestDirectory();
+        _testDir = DIRECTORIES.createDirectory(getTestName()).toFile();
     }
 
     @Test

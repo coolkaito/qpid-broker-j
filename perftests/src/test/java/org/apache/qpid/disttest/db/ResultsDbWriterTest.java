@@ -23,8 +23,8 @@ import static org.apache.qpid.disttest.message.ParticipantAttribute.ITERATION_NU
 import static org.apache.qpid.disttest.message.ParticipantAttribute.PARTICIPANT_NAME;
 import static org.apache.qpid.disttest.message.ParticipantAttribute.TEST_NAME;
 import static org.apache.qpid.disttest.message.ParticipantAttribute.THROUGHPUT;
-import static org.apache.qpid.test.utils.TestFileUtils.createTestDirectory;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -33,6 +33,7 @@ import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.Hashtable;
@@ -41,37 +42,49 @@ import java.util.TimeZone;
 import javax.naming.Context;
 import javax.naming.NamingException;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
+
 import org.apache.qpid.disttest.controller.ResultsForAllTests;
 import org.apache.qpid.disttest.db.ResultsDbWriter.Clock;
 import org.apache.qpid.disttest.message.ParticipantResult;
 import org.apache.qpid.disttest.results.ResultsTestFixture;
-import org.apache.qpid.test.utils.TestFileUtils;
-
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Test;
-
+import org.apache.qpid.test.utils.ClassScopedTestDirectory;
 import org.apache.qpid.test.utils.UnitTestBase;
 
 public class ResultsDbWriterTest extends UnitTestBase
 {
     private static final long _dummyTimestamp = 1234;
 
-    private File _tempDbDirectory;
+    @RegisterExtension
+    private static final ClassScopedTestDirectory DIRECTORIES = new ClassScopedTestDirectory();
+
     private final Clock _clock = mock(Clock.class);
     private final ResultsTestFixture _resultsTestFixture = new ResultsTestFixture();
+
+    private File _tempDbDirectory;
+    private File _databaseDirectory;
 
     @BeforeEach
     public void setUp() throws Exception
     {
-        _tempDbDirectory = createTestDirectory();
+        _tempDbDirectory = DIRECTORIES.createDirectory(getTestName()).toFile();
+        _databaseDirectory = new File(_tempDbDirectory, "perftestResultsDb");
         when(_clock.currentTimeMillis()).thenReturn(_dummyTimestamp);
     }
 
     @AfterEach
     public void tearDown()
     {
-        TestFileUtils.delete(_tempDbDirectory, true);
+        if (_databaseDirectory.exists())
+        {
+            // Derby reports a successful database shutdown with SQLState 08006.
+            final SQLException exception = assertThrows(SQLException.class,
+                    () -> DriverManager.getConnection("jdbc:derby:" + _databaseDirectory + ";shutdown=true"));
+            assertEquals("08006", exception.getSQLState());
+        }
     }
 
     @Test
@@ -117,7 +130,7 @@ public class ResultsDbWriterTest extends UnitTestBase
         Hashtable environment = new Hashtable();
 
         environment.put(ResultsDbWriter.DRIVER_NAME, "org.apache.derby.jdbc.EmbeddedDriver");
-        environment.put(ResultsDbWriter.URL, "jdbc:derby:" + _tempDbDirectory + "perftestResultsDb;create=true");
+        environment.put(ResultsDbWriter.URL, "jdbc:derby:" + _databaseDirectory + ";create=true");
 
         when(context.getEnvironment()).thenReturn(environment);
         return context;

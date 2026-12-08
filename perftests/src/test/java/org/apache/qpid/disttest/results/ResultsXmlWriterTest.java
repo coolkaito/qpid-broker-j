@@ -35,26 +35,30 @@ import java.nio.file.Files;
 import java.util.Collections;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 import org.apache.qpid.disttest.controller.ResultsForAllTests;
 import org.apache.qpid.disttest.message.ParticipantResult;
 import org.apache.qpid.disttest.results.aggregation.ITestResult;
-import org.apache.qpid.test.utils.TestFileUtils;
-
-import org.junit.jupiter.api.Test;
-
+import org.apache.qpid.test.utils.ClassScopedTestDirectory;
 import org.apache.qpid.test.utils.UnitTestBase;
 
 public class ResultsXmlWriterTest extends UnitTestBase
 {
-    private final File _outputDir = TestFileUtils.createTestDirectory();
+    @RegisterExtension
+    private static final ClassScopedTestDirectory DIRECTORIES = new ClassScopedTestDirectory();
 
-    private final ResultsWriter _resultsFileWriter = new ResultsXmlWriter(_outputDir);
+    private File _outputDir;
+
+    private ResultsWriter _resultsFileWriter;
 
     @BeforeEach
     public void setUp() throws Exception
     {
+        _outputDir = DIRECTORIES.createDirectory(getTestName()).toFile();
         assumeTrue(is(not(equalTo(IBM))).matches(getJvmVendor()), "Transformer on IBM JDK has different whitespace behaviour");
+        _resultsFileWriter = new ResultsXmlWriter(_outputDir);
     }
 
     @Test

@@ -28,27 +28,32 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
 
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
+
 import org.apache.qpid.disttest.controller.ResultsForAllTests;
 import org.apache.qpid.disttest.results.aggregation.ITestResult;
 import org.apache.qpid.disttest.results.formatting.CSVFormatter;
-import org.apache.qpid.test.utils.TestFileUtils;
-
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-
+import org.apache.qpid.test.utils.ClassScopedTestDirectory;
 import org.apache.qpid.test.utils.UnitTestBase;
 
 public class ResultsCsvWriterTest extends UnitTestBase
 {
+    @RegisterExtension
+    private static final ClassScopedTestDirectory DIRECTORIES = new ClassScopedTestDirectory();
+
     private final CSVFormatter _csvFormater = mock(CSVFormatter.class);
 
-    private final File _outputDir = TestFileUtils.createTestDirectory();
+    private File _outputDir;
 
-    private final ResultsCsvWriter _resultsFileWriter = new ResultsCsvWriter(_outputDir);
+    private ResultsCsvWriter _resultsFileWriter;
 
     @BeforeEach
     public void setUp() throws Exception
     {
+        _outputDir = DIRECTORIES.createDirectory(getTestName()).toFile();
+        _resultsFileWriter = new ResultsCsvWriter(_outputDir);
         _resultsFileWriter.setCsvFormater(_csvFormater);
     }
 

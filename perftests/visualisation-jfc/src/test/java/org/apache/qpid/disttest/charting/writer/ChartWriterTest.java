@@ -42,13 +42,17 @@ import org.jfree.data.general.DefaultPieDataset;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 import org.apache.qpid.disttest.charting.definition.ChartingDefinition;
-import org.apache.qpid.test.utils.TestFileUtils;
+import org.apache.qpid.test.utils.ClassScopedTestDirectory;
 import org.apache.qpid.test.utils.UnitTestBase;
 
 public class ChartWriterTest extends UnitTestBase
 {
+    @RegisterExtension
+    private static final ClassScopedTestDirectory DIRECTORIES = new ClassScopedTestDirectory();
+
     private JFreeChart _chart1;
     private JFreeChart _chart2;
 
@@ -56,16 +60,15 @@ public class ChartWriterTest extends UnitTestBase
     private ChartWriter _writer;
 
     @BeforeEach
-    public void setUp()
+    public void setUp() throws Exception
     {
+        _chartDir = DIRECTORIES.createDirectory(getTestName()).toFile();
         DefaultPieDataset dataset = new DefaultPieDataset();
         dataset.setValue("a", 1);
         dataset.setValue("b", 2);
 
         _chart1 = ChartFactory.createPieChart("chart1", dataset, true, true, false);
         _chart2 = ChartFactory.createPieChart("chart2", dataset, true, true, false);
-
-        _chartDir = TestFileUtils.createTestDirectory();
 
         _writer = new ChartWriter();
         _writer.setOutputDirectory(_chartDir);

@@ -32,15 +32,17 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.File;
 import java.io.FileWriter;
+import java.io.IOException;
 import java.util.List;
 import java.util.Properties;
 
-import org.apache.qpid.disttest.charting.ChartType;
-import org.apache.qpid.disttest.charting.ChartingException;
-
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
+import org.apache.qpid.disttest.charting.ChartType;
+import org.apache.qpid.disttest.charting.ChartingException;
+import org.apache.qpid.test.utils.ClassScopedTestDirectory;
 import org.apache.qpid.test.utils.UnitTestBase;
 
 public class ChartingDefinitionCreatorTest extends UnitTestBase
@@ -56,13 +58,17 @@ public class ChartingDefinitionCreatorTest extends UnitTestBase
 
     private static final String SYSTEM_PROPERTY_NAME = "ChartingDefinitionSysProp";
 
+    @RegisterExtension
+    private static final ClassScopedTestDirectory DIRECTORIES = new ClassScopedTestDirectory();
+
     private final ChartingDefinitionCreator _chartingDefinitionLoader = new ChartingDefinitionCreator();
+
     private File _testTempDir;
 
     @BeforeEach
-    public void setUp()
+    public void setUp() throws IOException
     {
-        _testTempDir = createTestTemporaryDirectory();
+        _testTempDir = DIRECTORIES.createDirectory(getTestName()).toFile();
     }
 
     @Test
@@ -153,13 +159,5 @@ public class ChartingDefinitionCreatorTest extends UnitTestBase
         }
 
         return chartDef;
-    }
-
-    private File createTestTemporaryDirectory()
-    {
-        File tmpDir = new File(System.getProperty("java.io.tmpdir"), "testdef" + System.nanoTime());
-        tmpDir.mkdirs();
-        tmpDir.deleteOnExit();
-        return tmpDir;
     }
 }
