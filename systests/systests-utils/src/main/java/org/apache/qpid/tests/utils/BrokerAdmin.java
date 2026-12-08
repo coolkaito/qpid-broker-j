@@ -22,6 +22,7 @@ package org.apache.qpid.tests.utils;
 
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
+import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
 import org.apache.qpid.server.plugin.Pluggable;
@@ -36,6 +37,51 @@ public interface BrokerAdmin extends Pluggable
     void beforeTestMethod(final Class testClass, final Method method);
     void afterTestMethod(final Class testClass, final Method method);
     void afterTestClass(final Class testClass);
+
+    default void setClassResources(final BrokerClassResources resources)
+    {
+    }
+
+    default void setInvocationResources(final BrokerInvocationResources resources)
+    {
+    }
+
+    default void beforeTestMethod(final Class testClass, final Method method, final String invocationName)
+    {
+        beforeTestMethod(testClass, method);
+    }
+
+    /** Finishes runtime resources only. The class owner restores settings and deletes files afterwards. */
+    default void finishClassRuntime(final Class testClass)
+    {
+        afterTestClass(testClass);
+    }
+
+    default void finishInvocationRuntime(final Class testClass, final Method method)
+    {
+        afterTestMethod(testClass, method);
+    }
+
+    /** Registers an exclusively owned external fixture directory at allocation time. */
+    default void registerArtifactDirectory(final Path directory)
+    {
+        throw new UnsupportedOperationException("Artifact ownership is not supported");
+    }
+
+    /**
+     * Preserves the current test's stores and working directory for failure diagnostics.
+     */
+    default void preserveTestArtifacts()
+    {
+    }
+
+    /**
+     * Returns the current per-test virtual host name, or null when the admin does not create per-test hosts.
+     */
+    default String getVirtualHostName()
+    {
+        return null;
+    }
 
     InetSocketAddress getBrokerAddress(PortType portType);
 
