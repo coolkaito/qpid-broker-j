@@ -55,7 +55,9 @@ public class TestFileUtils
     private static final String SUFFIX = "tmp";
 
     /**
-     * Create and return a temporary directory that will be deleted on exit.
+     * Creates a temporary directory and registers it for deletion on exit.
+     * Deletion on exit only succeeds if the directory is empty. Call {@link #deleteRecursively(Path)}
+     * to remove populated directories, or use JUnit's {@code @TempDir} for test fixtures.
      */
     public static File createTestDirectory()
     {
@@ -65,6 +67,7 @@ public class TestFileUtils
 
     /**
      * Creates an empty directory with a name like /tmp/dirNameStem-12345678
+     * The {@code deleteOnExit} option registers only the directory, not any files subsequently created in it.
      */
     public static File createTestDirectory(String dirNameStem, boolean deleteOnExit)
     {
