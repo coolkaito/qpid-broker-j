@@ -42,6 +42,11 @@ jobs:
           java-version: ${{ matrix.java }}
           distribution: 'temurin'
 
+      - name: Create Test Temporary Directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/qpid-test-artifacts"
+          echo "JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=$RUNNER_TEMP/qpid-test-artifacts" >> "$GITHUB_ENV"
+
       - name: Licence Check
         run: mvn -Papache-release,dependency-check clean apache-rat:check verify -DskipTests=true -DskipITs=true  -Dgpg.skip -Denforcer.skip=true -Dmaven.javadoc.skip=true
 
@@ -56,7 +61,10 @@ jobs:
         run: mvn test
 
       - name: Integration Tests
-        run: mvn verify -pl systests/protocol-tests-amqp-0-8,systests/protocol-tests-amqp-0-10,systests/protocol-tests-amqp-1-0,systests/qpid-systests-jms_1.1,systests/qpid-systests-jms_2.0,systests/qpid-systests-http-management,systests/qpid-systests-websocket -DskipTests=false -DskipITs=false
+        run: mvn verify -pl systests/systests-utils,systests/qpid-systests-jms-core,systests/qpid-systests-spawn-admin,systests/protocol-tests-amqp-0-8,systests/protocol-tests-amqp-0-10,systests/protocol-tests-amqp-1-0,systests/qpid-systests-jms_1.1,systests/qpid-systests-jms_2.0,systests/qpid-systests-http-management,systests/qpid-systests-websocket -DskipTests=false -DskipITs=false
+
+      - name: HA Fixture Lifecycle
+        run: mvn verify -pl bdbstore/systests -Dtest=GroupBrokerAdmin*Test -DskipTests=false -DskipITs=false
 
       - name: Archive Test Logs On Failure
         if: failure()
@@ -64,12 +72,65 @@ jobs:
           shopt -s globstar
           tar -czvf surefire-reports-jdk-${{ matrix.java }}.tar.gz **/target/surefire-reports/*
 
-      - name: Upload Test Logs On Failure
+      - name: Archive Test Fixtures On Failure
+        if: failure()
+        run: |
+          pwsh -File tools/collect-test-artifact-paths.ps1 -Root "$RUNNER_TEMP/qpid-test-artifacts" -NullSeparatedFile "$RUNNER_TEMP/fixture-paths"
+          tar -czvf test-fixtures-jdk-${{ matrix.java }}.tar.gz --null -T "$RUNNER_TEMP/fixture-paths"
+
+      - name: Upload Test Logs And Fixtures On Failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: surefire-reports-jdk-${{ matrix.java }}
-          path: surefire-reports-jdk-${{ matrix.java }}.tar.gz
+          path: |
+            surefire-reports-jdk-${{ matrix.java }}.tar.gz
+            test-fixtures-jdk-${{ matrix.java }}.tar.gz
 
       - name: Clean Up Before Caching
         run: rm -rf ~/.m2/repository/org/apache/qpid
+
+  windows-lifecycle:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ 17, 21, 25 ]
+    env:
+      MAVEN_ARGS: '-Dbdb-repo-enabled=true'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: ${{ matrix.java }}
+          distribution: 'temurin'
+          cache: maven
+      - name: Create Test Temporary Directory
+        run: |
+          $fixtures = Join-Path $env:RUNNER_TEMP 'qpid-test-artifacts'
+          New-Item -ItemType Directory -Force -Path $fixtures | Out-Null
+          'JAVA_TOOL_OPTIONS="-Djava.io.tmpdir={0}"' -f ($fixtures -replace '\\', '/') >> $env:GITHUB_ENV
+      - name: Install Lifecycle Test Dependencies
+        run: mvn -B -pl qpid-test-utils,systests/systests-utils,systests/qpid-systests-spawn-admin,bdbstore/systests -am install -DskipTests=true -DskipITs=true
+      - name: Lifecycle Tests
+        run: mvn -B -pl qpid-test-utils,systests/systests-utils,systests/qpid-systests-jms-core,systests/qpid-systests-spawn-admin verify -DskipTests=false -DskipITs=false
+      - name: HA Fixture Lifecycle
+        run: mvn -B -pl bdbstore/systests verify -Dtest=GroupBrokerAdmin*Test -DskipTests=false -DskipITs=false
+      - name: Collect Retained Fixtures
+        if: failure()
+        run: |
+          $roots = @(./tools/collect-test-artifact-paths.ps1 -Root "$env:RUNNER_TEMP/qpid-test-artifacts")
+          7z a -r test-fixtures.zip @roots
+          if ($LASTEXITCODE -eq 1) { Write-Warning 'Publishing partial diagnostics; see skipped files above.'; exit 0 }
+          exit $LASTEXITCODE
+      - name: Upload Lifecycle Diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-lifecycle-jdk-${{ matrix.java }}
+          path: |
+            **/target/surefire-reports/**
+            test-fixtures.zip

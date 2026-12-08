@@ -10,6 +10,10 @@ environment:
 
 install:
   - ps: |
+      $fixtures = Join-Path $env:TEMP 'qpid-test-artifacts'
+      New-Item -ItemType Directory -Force -Path $fixtures | Out-Null
+      $env:JAVA_TOOL_OPTIONS = '"-Djava.io.tmpdir={0}"' -f ($fixtures -replace '\\', '/')
+  - ps: |
       Add-Type -AssemblyName System.IO.Compression.FileSystem
       if (!(Test-Path -Path "C:\maven\apache-maven-3.10.2" )) {
         (new-object System.Net.WebClient).DownloadFile(
@@ -25,12 +29,42 @@ build_script:
 
 test_script:
   - mvn test -B -DskipITs=true --fail-at-end
-  - mvn verify -pl systests/protocol-tests-amqp-1-0,systests/protocol-tests-amqp-0-8,systests/protocol-tests-amqp-0-10 -DskipTests=false -DskipITs=false -B --fail-at-end
+  - mvn verify -pl systests/systests-utils,systests/qpid-systests-jms-core,systests/qpid-systests-spawn-admin,systests/protocol-tests-amqp-1-0,systests/protocol-tests-amqp-0-8,systests/protocol-tests-amqp-0-10 -DskipTests=false -DskipITs=false -B --fail-at-end
 
 on_failure:
   - ps: |
       7z a -r surefire-reports.zip '**\target\surefire-reports\*'
       Push-AppveyorArtifact surefire-reports.zip -DeploymentName 'Surefire Reports'
+  - ps: |
+      $fixtures = Join-Path $env:TEMP 'qpid-test-artifacts'
+      if (Test-Path -LiteralPath $fixtures)
+      {
+        $previousErrorActionPreference = $ErrorActionPreference
+        try
+        {
+          $ErrorActionPreference = 'Continue'
+          $artifactDirectories = @(./tools/collect-test-artifact-paths.ps1 -Root $fixtures)
+          7z a -r test-fixtures.zip @artifactDirectories
+          $archiveExitCode = $LASTEXITCODE
+        }
+        finally
+        {
+          $ErrorActionPreference = $previousErrorActionPreference
+        }
+        if ($archiveExitCode -notin 0, 1)
+        {
+          throw "Failed to archive retained test fixtures (7-Zip exit code: $archiveExitCode)"
+        }
+        if (!(Test-Path -LiteralPath 'test-fixtures.zip' -PathType Leaf))
+        {
+          throw '7-Zip did not create the test fixtures archive'
+        }
+        if ($archiveExitCode -eq 1)
+        {
+          Write-Warning 'Publishing partial test fixtures; see the 7-Zip warnings above for skipped files.'
+        }
+        Push-AppveyorArtifact test-fixtures.zip -DeploymentName 'Test Fixtures'
+      }
 
 on_finish:
   - ps: |
