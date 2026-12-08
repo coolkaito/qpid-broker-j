@@ -20,9 +20,12 @@
  */
 package org.apache.qpid.server.store.berkeleydb.replication;
 
+import static org.apache.qpid.systests.admin.SpawnBrokerAdmin.SYSTEST_PROPERTY_BROKER_OUTPUT_DRAIN_TIME;
+import static org.apache.qpid.systests.admin.SpawnBrokerAdmin.SYSTEST_PROPERTY_SPAWN_BROKER_SHUTDOWN_TIME;
 import static org.apache.qpid.systests.admin.SpawnBrokerAdmin.SYSTEST_PROPERTY_SPAWN_BROKER_STARTUP_TIME;
 
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -54,6 +57,7 @@ import org.apache.qpid.systests.admin.BrokerAdminException;
 import org.apache.qpid.systests.admin.SpawnBrokerAdmin;
 import org.apache.qpid.test.utils.PortHelper;
 import org.apache.qpid.tests.utils.BrokerAdmin;
+import org.apache.qpid.tests.utils.BrokerClassResources;
 
 public class GroupBrokerAdmin
 {
@@ -67,8 +71,9 @@ public class GroupBrokerAdmin
 
     private GroupMember[] _members;
     private ExecutorService _executorService;
-    private SpawnBrokerAdmin[] _brokers;
+    private MemberBrokerAdmin[] _brokers;
     private String _groupName;
+    private int _invocation;
 
     public void beforeTestClass(final Class testClass)
     {
@@ -77,9 +82,14 @@ public class GroupBrokerAdmin
         _groupName = runBrokerAdmin == null ? "test-ha" : runBrokerAdmin.groupName();
         _executorService = Executors.newFixedThreadPool(numberOfNodes);
 
-        _brokers = Stream.generate(SpawnBrokerAdmin::new).limit(numberOfNodes).toArray(SpawnBrokerAdmin[]::new);
+        _brokers = Stream.generate(() ->
+        {
+            final BrokerClassResources resources = new BrokerClassResources(testClass, null);
+            final MemberBrokerAdmin admin = new MemberBrokerAdmin(resources);
+            resources.attach(admin);
+            return admin;
+        }).limit(numberOfNodes).toArray(MemberBrokerAdmin[]::new);
 
-        boolean started = false;
         try
         {
             int startupTimeout = Integer.getInteger(SYSTEST_PROPERTY_SPAWN_BROKER_STARTUP_TIME, 30000);
@@ -88,35 +98,36 @@ public class GroupBrokerAdmin
                 admin.beforeTestClass(testClass);
                 return null;
             }).collect(Collectors.toList())));
-
-            started = true;
         }
-        finally
+        catch (RuntimeException | Error e)
         {
-            if (!started)
+            preserveTestArtifacts();
+            try
             {
-                for (SpawnBrokerAdmin a : _brokers)
-                {
-                    a.afterTestClass(testClass);
-                }
-                _executorService.shutdown();
-                _brokers = null;
-                _executorService = null;
+                afterTestClass(testClass);
             }
+            catch (RuntimeException | Error cleanup)
+            {
+                if (e != cleanup)
+                {
+                    e.addSuppressed(cleanup);
+                }
+            }
+            throw e;
         }
     }
 
     public void beforeTestMethod(final Class testClass, final Method method)
     {
         _members = initializeGroupData(_groupName, _brokers);
-        GroupMember first = _members[0];
-        first.getAdmin().beforeTestMethod(_members[0].getName(), NODE_TYPE, _members[0].getNodeAttributes());
+        final GroupMember first = _members[0];
+        first.getAdmin().beforeTestMethod(testClass, method);
         awaitNodeRoleReplicaOrMaster(first);
-        CompletableFuture<Void> f;
+        final CompletableFuture<Void> f;
         if (_members.length > 2)
         {
             f = invokeParallel(Arrays.stream(_members).skip(1).map(m -> (Callable<Void>) () -> {
-                m.getAdmin().beforeTestMethod(m.getName(), NODE_TYPE, m.getNodeAttributes());
+                m.getAdmin().beforeTestMethod(testClass, method);
                 return null;
             }).collect(Collectors.toList()));
         }
@@ -124,8 +135,7 @@ public class GroupBrokerAdmin
         {
             for (int i = 1; i < _members.length; i++)
             {
-                _members[i].getAdmin()
-                           .beforeTestMethod(_members[i].getName(), NODE_TYPE, _members[i].getNodeAttributes());
+                _members[i].getAdmin().beforeTestMethod(testClass, method);
             }
             f = CompletableFuture.completedFuture(null);
         }
@@ -152,19 +162,31 @@ public class GroupBrokerAdmin
         {
             if (_brokers != null)
             {
-                awaitFuture(WAIT_LIMIT, invokeParallel(Arrays.stream(_brokers).map(m -> (Callable<Void>) () -> {
-                    m.afterTestClass(testClass);
-                    return null;
-                }).collect(Collectors.toList())));
-                _brokers = null;
+                final List<BrokerClassResources> resources = Arrays.stream(_brokers)
+                        .map(admin -> admin._resources).collect(Collectors.toList());
+                final long shutdownTime = Math.max(1L,
+                        Long.getLong(SYSTEST_PROPERTY_SPAWN_BROKER_SHUTDOWN_TIME, 10000L));
+                final long drainTime = Math.max(1L, Long.getLong(SYSTEST_PROPERTY_BROKER_OUTPUT_DRAIN_TIME, 5000L));
+                final Duration timeout = Duration.ofMillis(WAIT_LIMIT).plusMillis(shutdownTime)
+                        .plusMillis(shutdownTime).plusMillis(drainTime);
+                BrokerClassResources.closeAll(resources, _executorService, timeout);
             }
         }
         finally
         {
+            _brokers = null;
             if (_executorService != null)
             {
                 _executorService.shutdown();
             }
+        }
+    }
+
+    public void preserveTestArtifacts()
+    {
+        if (_brokers != null)
+        {
+            Arrays.stream(_brokers).forEach(SpawnBrokerAdmin::preserveTestArtifacts);
         }
     }
 
@@ -340,11 +362,12 @@ public class GroupBrokerAdmin
         return member.getAdmin();
     }
 
-    private GroupMember[] initializeGroupData(final String groupName, final SpawnBrokerAdmin[] admins)
+    private GroupMember[] initializeGroupData(final String groupName, final MemberBrokerAdmin[] admins)
     {
-        PortHelper helper = new PortHelper();
-        int[] ports = new int[admins.length];
-        String[] addresses = new String[admins.length];
+        final String nodePrefix = "node-" + ++_invocation + "-";
+        final PortHelper helper = new PortHelper();
+        final int[] ports = new int[admins.length];
+        final String[] addresses = new String[admins.length];
         int port = -1;
         for (int i = 0; i < admins.length; i++)
         {
@@ -361,12 +384,12 @@ public class GroupBrokerAdmin
         String permitted = objectToJson(addresses);
         String contextAsString = objectToJson(context);
 
-        GroupMember[] members = new GroupMember[admins.length];
+        final GroupMember[] members = new GroupMember[admins.length];
         for (int i = 0; i < admins.length; i++)
         {
-            String nodeName = "node-" + ports[i];
+            final String nodeName = nodePrefix + ports[i];
 
-            Map<String, Object> nodeAttributes = new HashMap<>();
+            final Map<String, Object> nodeAttributes = new HashMap<>();
             nodeAttributes.put(BDBHAVirtualHostNode.GROUP_NAME, groupName);
             nodeAttributes.put(BDBHAVirtualHostNode.NAME, nodeName);
             nodeAttributes.put(BDBHAVirtualHostNode.ADDRESS, addresses[i]);
@@ -375,15 +398,15 @@ public class GroupBrokerAdmin
             nodeAttributes.put(BDBHAVirtualHostNode.HELPER_ADDRESS, addresses[0]);
             if (i > 0)
             {
-                nodeAttributes.put(BDBHAVirtualHostNode.HELPER_NODE_NAME, "node-" + ports[0]);
+                nodeAttributes.put(BDBHAVirtualHostNode.HELPER_NODE_NAME, nodePrefix + ports[0]);
             }
             nodeAttributes.put(BDBHAVirtualHostNode.PERMITTED_NODES, permitted);
             nodeAttributes.put(BDBHAVirtualHostNode.CONTEXT, contextAsString);
+            admins[i]._nodeAttributes = nodeAttributes;
             members[i] = new GroupMember(nodeName,
                                          admins[i].getBrokerAddress(BrokerAdmin.PortType.AMQP).getPort(),
                                          port,
-                                         admins[i],
-                                         nodeAttributes);
+                                         admins[i]);
         }
         return members;
     }
@@ -475,9 +498,26 @@ public class GroupBrokerAdmin
         }
     }
 
+    private static final class MemberBrokerAdmin extends SpawnBrokerAdmin
+    {
+        private final BrokerClassResources _resources;
+        private Map<String, Object> _nodeAttributes;
+
+        private MemberBrokerAdmin(final BrokerClassResources resources)
+        {
+            _resources = resources;
+        }
+
+        @Override
+        public void beforeTestMethod(final Class testClass, final Method method, final String invocationName)
+        {
+            // Member names and helper references must be allocated together for the replication group.
+            createVirtualHostNode((String) _nodeAttributes.get(BDBHAVirtualHostNode.NAME), NODE_TYPE, _nodeAttributes);
+        }
+    }
+
     private static class GroupMember
     {
-        private final Map<String, Object> _nodeAttributes;
         private final SpawnBrokerAdmin _admin;
         private final int _bdbPort;
         private final int _amqpPort;
@@ -486,14 +526,12 @@ public class GroupBrokerAdmin
         private GroupMember(final String name,
                             final int amqpPort,
                             final int bdbPort,
-                            final SpawnBrokerAdmin admin,
-                            final Map<String, Object> nodeAttributes)
+                            final SpawnBrokerAdmin admin)
         {
             _name = name;
             _admin = admin;
             _bdbPort = bdbPort;
             _amqpPort = amqpPort;
-            _nodeAttributes = nodeAttributes;
         }
 
         private String getName()
@@ -514,11 +552,6 @@ public class GroupBrokerAdmin
         private int getAmqpPort()
         {
             return _amqpPort;
-        }
-
-        private Map<String, Object> getNodeAttributes()
-        {
-            return _nodeAttributes;
         }
     }
 }

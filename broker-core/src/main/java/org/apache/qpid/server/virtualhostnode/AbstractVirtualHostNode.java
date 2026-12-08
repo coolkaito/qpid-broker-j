@@ -163,6 +163,7 @@ public abstract class AbstractVirtualHostNode<X extends AbstractVirtualHostNode<
 
         try
         {
+            _virtualHostExecutor.start();
             activate().whenCompleteAsync((result, throwable) ->
             {
                 if (throwable != null)
@@ -312,6 +313,7 @@ public abstract class AbstractVirtualHostNode<X extends AbstractVirtualHostNode<
         return childCloseFuture.whenComplete((result, throwable) ->
         {
             closeConfigurationStoreSafely();
+            _virtualHostExecutor.stop();
             setState(stoppedState);
         });
     }

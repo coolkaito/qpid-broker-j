@@ -242,7 +242,9 @@ public class AbstractStandardVirtualHostNodeTest extends UnitTestBase
     @Test
     public void testStopStartVHN()
     {
-        final DurableConfigurationStore configStore = configStoreThatProducesNoRecords();
+        final UUID virtualHostId = randomUUID();
+        final DurableConfigurationStore configStore =
+                configStoreThatProduces(createVirtualHostConfiguredObjectRecord(virtualHostId));
         final Map<String, Object> nodeAttributes = Map.of(VirtualHostNode.NAME, TEST_VIRTUAL_HOST_NODE_NAME,
                 VirtualHostNode.ID, _nodeId);
         final VirtualHostNode<?> node = new TestVirtualHostNode(_broker, nodeAttributes, configStore);
@@ -250,12 +252,16 @@ public class AbstractStandardVirtualHostNodeTest extends UnitTestBase
         node.start();
 
         assertEquals(State.ACTIVE, node.getState(), "Unexpected virtual host node state");
+        assertTrue(node.getChildExecutor().isRunning());
 
         node.stop();
         assertEquals(State.STOPPED, node.getState(), "Unexpected virtual host node state after stop");
+        assertFalse(node.getChildExecutor().isRunning());
 
         node.start();
         assertEquals(State.ACTIVE, node.getState(), "Unexpected virtual host node state after start");
+        assertTrue(node.getChildExecutor().isRunning());
+        assertEquals(virtualHostId, node.getVirtualHost().getId(), "The original virtual host must be recovered");
         node.close();
     }
 
@@ -466,10 +472,12 @@ public class AbstractStandardVirtualHostNodeTest extends UnitTestBase
         final AbstractVirtualHostNode<?> node = createTestStandardVirtualHostNode(attributes, store);
         node.open();
         assertEquals(State.ERRORED, node.getState(), "Unexpected node state");
+        assertFalse(node.getChildExecutor().isRunning());
         doNothing().when(store).init(any(ConfiguredObject.class));
 
         node.start();
         assertEquals(State.ACTIVE, node.getState(), "Unexpected state");
+        assertTrue(node.getChildExecutor().isRunning());
         node.close();
     }
 

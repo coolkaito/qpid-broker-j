@@ -36,11 +36,10 @@ import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
-import java.text.SimpleDateFormat;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,9 +47,13 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -63,15 +66,15 @@ import javax.naming.NamingException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 import org.apache.qpid.server.plugin.PluggableService;
-import org.apache.qpid.server.util.FileUtils;
 import org.apache.qpid.server.util.SystemUtils;
 import org.apache.qpid.systests.AmqpManagementFacade;
 import org.apache.qpid.tests.utils.BrokerAdmin;
+import org.apache.qpid.tests.utils.BrokerClassResources;
+import org.apache.qpid.tests.utils.BrokerInvocationResources;
 import org.apache.qpid.tests.utils.ConfigItem;
 import org.apache.qpid.tests.utils.SystemTestBrokerContext;
 
@@ -82,6 +85,8 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
     private static final Logger LOGGER = LoggerFactory.getLogger(SpawnBrokerAdmin.class);
 
     public static final String SYSTEST_PROPERTY_SPAWN_BROKER_STARTUP_TIME = "qpid.systests.broker_startup_time";
+    public static final String SYSTEST_PROPERTY_SPAWN_BROKER_SHUTDOWN_TIME = "qpid.systests.broker_shutdown_time";
+    public static final String SYSTEST_PROPERTY_BROKER_OUTPUT_DRAIN_TIME = "qpid.systests.broker_output_drain_time";
     private static final String SYSTEST_PROPERTY_VIRTUALHOSTNODE_TYPE = "virtualhostnode.type";
     private static final String SYSTEST_PROPERTY_VIRTUALHOST_BLUEPRINT = "virtualhostnode.context.blueprint";
     private static final String SYSTEST_PROPERTY_INITIAL_CONFIGURATION_LOCATION = "qpid.initialConfigurationLocation";
@@ -89,45 +94,108 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
     private static final String AMQP_QUEUE_TYPE = "org.apache.qpid.Queue";
     private static final String AMQP_NODE_TYPE = "org.apache.qpid.VirtualHostNode";
     private static final String AMQP_VIRTUAL_HOST_TYPE = "org.apache.qpid.VirtualHost";
-
     private static final AtomicLong COUNTER = new AtomicLong();
+
+    private final long _id = COUNTER.incrementAndGet();
+    private BrokerClassResources _classResources;
+    private BrokerInvocationResources _invocationResources;
 
     private String _currentWorkDirectory;
     private ExecutorService _executorService;
+    private Future<?> _outputHandler;
     private Process _process;
     private Integer _pid;
     private List<ListeningPort> _ports;
     private boolean _isPersistentStore;
     private String _virtualHostNodeName;
-    private final long _id = COUNTER.incrementAndGet();
 
     @Override
     public void beforeTestClass(final Class testClass)
     {
+        if (_classResources == null)
+        {
+            final BrokerClassResources resources = new BrokerClassResources(testClass, null);
+            resources.attach(this);
+        }
         startBroker(testClass);
     }
 
     @Override
     public void beforeTestMethod(final Class testClass, final Method method)
     {
+        _invocationResources = _classResources.invocation(method, null);
+        _invocationResources.start();
+    }
+
+    @Override
+    public void beforeTestMethod(final Class testClass, final Method method, final String virtualHostNodeName)
+    {
         final String nodeType = System.getProperty(SYSTEST_PROPERTY_VIRTUALHOSTNODE_TYPE, "JSON");
-        final String virtualHostNodeName = testClass.getSimpleName() + "_" + method.getName();
         final Map<String, Object> attributes = getNodeAttributes(virtualHostNodeName, nodeType);
 
-        beforeTestMethod(virtualHostNodeName, nodeType, attributes);
+        createVirtualHostNode(virtualHostNodeName, nodeType, attributes);
     }
 
     @Override
     public void afterTestMethod(final Class testClass, final Method method)
     {
-        if (_virtualHostNodeName != null)
+        if (_invocationResources != null)
         {
-            deleteVirtualHostNode(_virtualHostNodeName);
+            _invocationResources.close();
+        }
+    }
+
+    @Override
+    public void finishInvocationRuntime(final Class testClass, final Method method)
+    {
+        try
+        {
+            if (_virtualHostNodeName != null)
+            {
+                transitionVirtualHostNode(Map.of("defaultVirtualHostNode", false, "desiredState", "STOPPED"));
+            }
+        }
+        finally
+        {
+            _virtualHostNodeName = null;
+        }
+    }
+
+    @Override
+    public void setClassResources(final BrokerClassResources resources)
+    {
+        _classResources = resources;
+    }
+
+    @Override
+    public void setInvocationResources(final BrokerInvocationResources resources)
+    {
+        _invocationResources = resources;
+    }
+
+    @Override
+    public void registerArtifactDirectory(final Path directory)
+    {
+        _classResources.registerDirectory(directory);
+    }
+
+    @Override
+    public void preserveTestArtifacts()
+    {
+        if (_classResources != null)
+        {
+            _classResources.retain();
         }
     }
 
     @Override
     public void afterTestClass(final Class testClass)
+    {
+        close();
+    }
+
+    @Override
+    public void finishClassRuntime(final Class testClass)
     {
         shutdownBroker();
     }
@@ -326,12 +394,20 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
     @Override
     public void close()
     {
-        shutdownBroker();
+        if (_classResources != null)
+        {
+            _classResources.close();
+        }
+        else
+        {
+            shutdownBroker();
+        }
     }
 
-    public void beforeTestMethod(final String virtualHostNodeName,
-                                 final String nodeType,
-                                 final Map<String, Object> attributes)
+    /** Creates a custom node from the setup callback of an already registered invocation. */
+    protected void createVirtualHostNode(final String virtualHostNodeName,
+                                        final String nodeType,
+                                        final Map<String, Object> attributes)
     {
         _isPersistentStore = !"Memory".equals(nodeType);
         _virtualHostNodeName = virtualHostNodeName;
@@ -356,14 +432,7 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
         {
             throw new BrokerAdminException("Virtual host is not created");
         }
-        invokeManagementOperation(true, (amqpManagementFacade, session) -> {
-            amqpManagementFacade.updateEntityUsingAmqpManagementAndReceiveResponse(_virtualHostNodeName,
-                                                                                   AMQP_NODE_TYPE,
-                                                                                   Collections.singletonMap(
-                                                                                           "desiredState",
-                                                                                           "ACTIVE"), session);
-            return null;
-        });
+        transitionVirtualHostNode(Map.of("desiredState", "ACTIVE"));
     }
 
     public void stop()
@@ -372,13 +441,15 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
         {
             throw new BrokerAdminException("Virtual host is not created");
         }
-        invokeManagementOperation(true, (amqpManagementFacade, session) -> {
+        transitionVirtualHostNode(Map.of("desiredState", "STOPPED"));
+    }
+
+    private void transitionVirtualHostNode(final Map<String, Object> attributes)
+    {
+        invokeManagementOperation(true, (amqpManagementFacade, session) ->
+        {
             amqpManagementFacade.updateEntityUsingAmqpManagementAndReceiveResponse(_virtualHostNodeName,
-                                                                                   AMQP_NODE_TYPE,
-                                                                                   Collections.singletonMap(
-                                                                                           "desiredState",
-                                                                                           "STOPPED"),
-                                                                                   session);
+                    AMQP_NODE_TYPE, attributes, session);
             return null;
         });
     }
@@ -434,6 +505,7 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
         return value;
     }
 
+    @Override
     public String getVirtualHostName()
     {
         return _virtualHostNodeName;
@@ -533,18 +605,6 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
         return attributes;
     }
 
-    private void deleteVirtualHostNode(final String virtualHostNodeName)
-    {
-        invokeManagementOperation(true,
-                                  (amqpManagementFacade, session) -> {
-                                      amqpManagementFacade.deleteEntityUsingAmqpManagement(virtualHostNodeName,
-                                                                                           session,
-                                                                                           AMQP_NODE_TYPE);
-                                      _virtualHostNodeName = null;
-                                      return null;
-                                  });
-    }
-
     private <T> T invokeManagementOperation(boolean isBrokerOperation, AmqpManagementOperation<T> operation)
     {
         try
@@ -590,16 +650,10 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
 
     private void startBroker(final Class testClass)
     {
-        String timestamp = new SimpleDateFormat("yyyyMMddHHmmss").format(new Date(System.currentTimeMillis()));
-        boolean brokerStarted = false;
         try
         {
-            _currentWorkDirectory =
-                    Files.createTempDirectory(String.format("qpid-work-%d-%s-%s-",
-                            _id,
-                            testClass.getSimpleName(),
-                            timestamp))
-                            .toString();
+            _currentWorkDirectory = _classResources.createDirectory(
+                    "qpid-work-" + testClass.getSimpleName()).toString();
 
             String readyLogPattern = "BRK-1004 : Qpid Broker Ready";
 
@@ -627,11 +681,11 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
 
             _executorService = Executors.newFixedThreadPool(1, r -> {
                 Thread t = new Thread(r, "SPAWN-" + _id);
-                t.setDaemon(false);
+                t.setDaemon(true);
                 return t;
             });
 
-            _executorService.submit(brokerSystemOutputHandler);
+            _outputHandler = _executorService.submit(brokerSystemOutputHandler);
             if (!readyLatch.await(startUpTime, TimeUnit.MILLISECONDS))
             {
                 LOGGER.warn("Spawned broker failed to become ready within {} ms. Ready line '{}'",
@@ -670,43 +724,45 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
                         System.currentTimeMillis() - startTime,
                         _pid);
             LOGGER.info("Broker ports: {}", _ports);
-            brokerStarted = true;
         }
-        catch (RuntimeException e)
+        catch (RuntimeException | Error e)
         {
+            cleanupFailedStartup(e);
             throw e;
         }
         catch (InterruptedException e)
         {
             Thread.currentThread().interrupt();
+            cleanupFailedStartup(e);
+            throw new BrokerAdminException("Interrupted whilst starting broker", e);
         }
         catch (Exception e)
         {
+            cleanupFailedStartup(e);
             throw new BrokerAdminException(String.format("Unexpected exception on broker startup: %s", e), e);
         }
-        finally
+    }
+
+    private void cleanupFailedStartup(final Throwable startupFailure)
+    {
+        LOGGER.warn("Broker failed to start");
+        preserveTestArtifacts();
+        try
         {
-            if (!brokerStarted)
+            shutdownBroker();
+        }
+        catch (RuntimeException | Error cleanupFailure)
+        {
+            if (startupFailure != cleanupFailure)
             {
-                LOGGER.warn("Broker failed to start");
-                if (_process != null)
-                {
-                    _process.destroy();
-                    _process = null;
-                }
-                if (_executorService != null)
-                {
-                    _executorService.shutdown();
-                    _executorService = null;
-                }
-                _ports = null;
-                _pid = null;
+                startupFailure.addSuppressed(cleanupFailure);
             }
         }
     }
 
 
-    private ProcessBuilder createBrokerProcessBuilder(String currentWorkDirectory, Class testClass) throws IOException
+    ProcessBuilder createBrokerProcessBuilder(final String currentWorkDirectory, final Class testClass)
+            throws IOException
     {
         String initialConfiguration = System.getProperty(SYSTEST_PROPERTY_INITIAL_CONFIGURATION_LOCATION);
         if (initialConfiguration == null)
@@ -750,7 +806,7 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
         final ConfigItem[] configItems = (ConfigItem[]) testClass.getAnnotationsByType(ConfigItem.class);
 
         List<String> jvmArguments = new ArrayList<>();
-        jvmArguments.add("java");
+        jvmArguments.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
         jvmArguments.add("-Djava.io.tmpdir=" + escape(System.getProperty("java.io.tmpdir")));
         jvmArguments.add("-Dlogback.configurationFile=default-broker-logback.xml");
         jvmArguments.add("-Dqpid.tests.mms.messagestore.persistence=true");
@@ -804,54 +860,131 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
 
     private void shutdownBroker()
     {
+        final AtomicBoolean interrupted = new AtomicBoolean(Thread.interrupted());
         try
         {
-            if (SystemUtils.isWindows())
+            shutdownBroker(interrupted);
+        }
+        finally
+        {
+            if (interrupted.get())
             {
-                doWindowsKill();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void shutdownBroker(final AtomicBoolean interrupted)
+    {
+        final Process process = _process;
+        boolean terminated = process == null;
+        try
+        {
+            final long shutdownTime = Math.max(1L,
+                    Long.getLong(SYSTEST_PROPERTY_SPAWN_BROKER_SHUTDOWN_TIME, 10000L));
+            final long gracefulDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownTime);
+            if (SystemUtils.isWindows() && process != null)
+            {
+                doWindowsKill(gracefulDeadline, interrupted);
             }
 
-            if (_process != null)
+            if (process != null)
             {
                 LOGGER.info("Destroying broker process");
-                _process.destroy();
+                // Process.destroy() closes stdout before the output handler can drain shutdown diagnostics.
+                final ProcessHandle processHandle = process.toHandle();
+                processHandle.destroy();
+                terminated = !interrupted.get() && awaitProcess(process, gracefulDeadline, interrupted);
+                final boolean forcedTermination = !terminated;
+                if (forcedTermination)
+                {
+                    preserveTestArtifacts();
+                    LOGGER.warn("Forcing broker process termination");
+                    processHandle.destroyForcibly();
+                    terminated = awaitProcess(process,
+                            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownTime), interrupted);
+                }
+                if (!terminated)
+                {
+                    preserveTestArtifacts();
+                    throw new BrokerAdminException("Broker did not terminate within the shutdown time limit");
+                }
+                LOGGER.info("Broker exited: {}", process.exitValue());
 
-                reapChildProcess();
+                BrokerAdminException shutdownFailure = forcedTermination ?
+                        new BrokerAdminException("Broker shutdown required forced termination") : null;
+                try
+                {
+                    awaitOutputHandler(interrupted);
+                    closeProcessStreams(process);
+                }
+                catch (BrokerAdminException e)
+                {
+                    preserveTestArtifacts();
+                    if (shutdownFailure == null)
+                    {
+                        shutdownFailure = e;
+                    }
+                    else
+                    {
+                        shutdownFailure.addSuppressed(e);
+                    }
+                    // Closing a pipe can block behind its reader. Keep that cleanup off the test thread.
+                    final Thread closer = new Thread(() -> closeProcessStreams(process), "SPAWN-" + _id + "-cleanup");
+                    closer.setDaemon(true);
+                    closer.start();
+                }
+                if (shutdownFailure != null)
+                {
+                    throw shutdownFailure;
+                }
             }
+        }
+        catch (RuntimeException | Error e)
+        {
+            preserveTestArtifacts();
+            throw e;
         }
         finally
         {
             if (_executorService != null)
             {
+                if (_outputHandler != null && !_outputHandler.isDone())
+                {
+                    _outputHandler.cancel(true);
+                }
                 _executorService.shutdown();
                 _executorService = null;
             }
+            _outputHandler = null;
             if (_ports != null)
             {
                 _ports.clear();
                 _ports = null;
             }
-            _pid = null;
-            _process = null;
-            if (_currentWorkDirectory != null && Boolean.getBoolean("broker.clean.between.tests"))
+            if (terminated)
             {
-                if (FileUtils.delete(new File(_currentWorkDirectory), true))
-                {
-                    _currentWorkDirectory = null;
-                }
+                _pid = null;
+                _process = null;
             }
+
         }
     }
 
-    private void doWindowsKill()
+    private void doWindowsKill(final long deadline, final AtomicBoolean interrupted)
     {
         if (_pid != null)
         {
             try
             {
-                Process p;
-                p = Runtime.getRuntime().exec(new String[]{"taskkill", "/PID", Integer.toString(_pid), "/T", "/F"});
-                consumeAllOutput(p);
+                final Process process = new ProcessBuilder("taskkill", "/PID", Integer.toString(_pid), "/T", "/F")
+                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                        .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                if (!awaitProcess(process, deadline, interrupted))
+                {
+                    process.destroyForcibly();
+                    LOGGER.warn("Timed out waiting for taskkill for broker PID {}", _pid);
+                }
             }
             catch (IOException e)
             {
@@ -860,43 +993,68 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
         }
     }
 
-    private static void consumeAllOutput(Process p) throws IOException
+    private static boolean awaitProcess(final Process process, final long deadline, final AtomicBoolean interrupted)
     {
-        try (InputStreamReader inputStreamReader = new InputStreamReader(p.getInputStream()))
-        {
-            try (BufferedReader reader = new BufferedReader(inputStreamReader))
-            {
-                String line;
-                while ((line = reader.readLine()) != null)
-                {
-                    LOGGER.debug("Consuming output: {}", line);
-                }
-            }
-        }
-    }
-
-    private void reapChildProcess()
-    {
-        try
-        {
-            _process.waitFor();
-            LOGGER.info("broker exited: " + _process.exitValue());
-        }
-        catch (InterruptedException e)
-        {
-            LOGGER.error("Interrupted whilst waiting for process shutdown");
-            Thread.currentThread().interrupt();
-        }
-        finally
+        do
         {
             try
             {
-                _process.getInputStream().close();
-                _process.getErrorStream().close();
-                _process.getOutputStream().close();
+                return process.waitFor(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             }
-            catch (IOException ignored)
+            catch (InterruptedException e)
             {
+                interrupted.set(true);
+            }
+        }
+        while (System.nanoTime() < deadline);
+        return false;
+    }
+
+    private void awaitOutputHandler(final AtomicBoolean interrupted)
+    {
+        if (_outputHandler == null)
+        {
+            return;
+        }
+        final long drainTime = Math.max(1L, Long.getLong(SYSTEST_PROPERTY_BROKER_OUTPUT_DRAIN_TIME, 5000L));
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(drainTime);
+        InterruptedException interruption = null;
+        do
+        {
+            try
+            {
+                _outputHandler.get(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                return;
+            }
+            catch (InterruptedException e)
+            {
+                interrupted.set(true);
+                interruption = e;
+            }
+            catch (ExecutionException | TimeoutException e)
+            {
+                LOGGER.warn("Could not finish reading broker output", e);
+                throw new BrokerAdminException("Could not finish reading broker output", e);
+            }
+        }
+        while (System.nanoTime() < deadline);
+        LOGGER.warn("Interrupted while draining broker output; the drain time limit expired");
+        throw new BrokerAdminException("Interrupted while draining broker output; the drain time limit expired",
+                interruption);
+    }
+
+    private static void closeProcessStreams(final Process process)
+    {
+        for (final Closeable stream : List.of(process.getInputStream(), process.getErrorStream(),
+                process.getOutputStream()))
+        {
+            try
+            {
+                stream.close();
+            }
+            catch (IOException ignore)
+            {
+                // The process has exited; there is no further recovery for a closed pipe.
             }
         }
     }
@@ -908,7 +1066,6 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
         private final BufferedReader _in;
         private final List<ListeningPort> _amqpPorts;
         private final Pattern _readyPattern;
-        private final Pattern _stoppedPattern;
         private final Pattern _pidPattern;
         private final Pattern _amqpPortPattern;
         private final CountDownLatch _readyLatch;
@@ -923,7 +1080,6 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
             _in = new BufferedReader(new InputStreamReader(in));
 
             _readyPattern = Pattern.compile("BRK-1004 : Qpid Broker Ready");
-            _stoppedPattern = Pattern.compile("BRK-1005 : Stopped");
             _amqpPortPattern = Pattern.compile("BRK-1002 : Starting : Listening on (\\w*) port ([0-9]+)");
             _pidPattern = Pattern.compile("BRK-1017 : Process : PID : ([0-9]+)");
             _readyLatch = readyLatch;
@@ -932,10 +1088,10 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
         @Override
         public void run()
         {
-            try
+            try (final BufferedReader reader = _in)
             {
                 String line;
-                while ((line = _in.readLine()) != null)
+                while ((line = reader.readLine()) != null)
                 {
                     LOGGER.info(line);
 
@@ -959,23 +1115,11 @@ public class SpawnBrokerAdmin implements BrokerAdmin, Closeable
                             _readyLatch.countDown();
                         }
                     }
-
-                    Matcher stopMatcher = _stoppedPattern.matcher(line);
-                    if (stopMatcher.find())
-                    {
-                        break;
-                    }
-
-                    if (line.contains("Error:"))
-                    {
-                        break;
-                    }
                 }
             }
             catch (IOException e)
             {
-                LOGGER.warn(e.getMessage()
-                            + " : Broker stream from unexpectedly closed; last log lines written by Broker may be lost.");
+                throw new BrokerAdminException("Could not read broker output; final diagnostic lines may be lost", e);
             }
         }
 
